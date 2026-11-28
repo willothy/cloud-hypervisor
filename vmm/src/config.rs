@@ -5494,6 +5494,43 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
     }
 
     #[test]
+    fn test_pmem_empty_is_written_only_when_set() {
+        // A backed device's config carries exactly the fields a VMM from
+        // before placeholders knows.
+        let backed = serde_json::to_value(pmem_fixture()).unwrap();
+        let keys: Vec<&str> = backed
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert!(!keys.contains(&"empty"), "{keys:?}");
+        assert!(keys.iter().all(|k| {
+            [
+                "id",
+                "iommu",
+                "pci_segment",
+                "pci_device_id",
+                "file",
+                "fd",
+                "size",
+                "discard_writes",
+            ]
+            .contains(k)
+        }));
+
+        let placeholder = serde_json::to_value(PmemConfig {
+            file: None,
+            empty: true,
+            ..pmem_fixture()
+        })
+        .unwrap();
+        assert_eq!(placeholder["empty"], serde_json::Value::Bool(true));
+        let read_back: PmemConfig = serde_json::from_value(placeholder).unwrap();
+        assert!(read_back.empty);
+    }
+
+    #[test]
     fn test_pmem_fd_is_not_deserialized() {
         // An fd in a serialized config is never a live descriptor in the
         // receiving process, so it deserializes as -1.

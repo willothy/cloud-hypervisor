@@ -301,8 +301,10 @@ pub struct PmemState {
     acked_features: u64,
     config: VirtioPmemConfig,
     /// Set when the device was saved as an empty placeholder: a reserved
-    /// window with no backing, reported to the guest with size 0.
-    #[serde(default)]
+    /// window with no backing, reported to the guest with size 0. Written
+    /// only when set, so a backed device's state reads the same to a VMM
+    /// without this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     placeholder: Option<PmemPlaceholder>,
 }
 
@@ -744,6 +746,26 @@ mod tests {
         assert!(pmem(Some(backing(2 * MIB2)), Some(state)).is_err());
         let state = saved(&mut pmem(Some(backing(MIB2)), None).unwrap());
         assert!(pmem(None, Some(state)).is_err());
+    }
+
+    #[test]
+    fn test_backed_state_omits_the_placeholder_mark() {
+        /// The state as a VMM from before placeholders reads it, refusing
+        /// any field it doesn't know.
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        #[expect(dead_code)]
+        struct OldPmemState {
+            avail_features: u64,
+            acked_features: u64,
+            config: VirtioPmemConfig,
+        }
+
+        let backed = pmem(Some(backing(MIB2)), None).unwrap().snapshot().unwrap();
+        backed.to_state::<OldPmemState>().unwrap();
+
+        let placeholder = pmem(None, None).unwrap().snapshot().unwrap();
+        assert!(placeholder.to_state::<OldPmemState>().is_err());
     }
 
     #[test]

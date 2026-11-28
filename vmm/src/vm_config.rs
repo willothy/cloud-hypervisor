@@ -713,8 +713,9 @@ pub struct PmemConfig {
     pub discard_writes: bool,
     /// An empty placeholder with no backing: `size` bytes of guest address
     /// space are reserved for it, and the guest sees it with size 0 until a
-    /// restore gives it a backing descriptor.
-    #[serde(default)]
+    /// restore gives it a backing descriptor. Written only when set, so a
+    /// backed device's config reads the same to a VMM without this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub empty: bool,
 }
 
