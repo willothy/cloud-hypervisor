@@ -6,6 +6,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 #[cfg(feature = "ivshmem")]
 use std::fs;
+use std::io::{self, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::result;
 use std::str::FromStr;
@@ -2487,6 +2488,20 @@ impl PmemConfig {
             discard_writes,
             empty,
         })
+    }
+
+    /// How many bytes of `backing`, this device's backing file, the device
+    /// maps.
+    ///
+    /// A descriptor passed for a restore is always measured, since a
+    /// restore checks the descriptor itself against what the guest saw; a
+    /// configured `size` is never taken in its place. Otherwise `size`
+    /// wins when given, and the backing's whole length is used when not.
+    pub fn backing_size(&self, backing: &mut impl Seek, restoring: bool) -> io::Result<u64> {
+        match self.size {
+            Some(size) if !(restoring && self.fd.is_some()) => Ok(size),
+            _ => backing.seek(SeekFrom::End(0)),
+        }
     }
 
     pub fn validate(&self, vm_config: &VmConfig) -> ValidationResult<()> {
@@ -5429,6 +5444,53 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         PmemConfig::parse("empty=off,size=64G").unwrap_err();
 
         Ok(())
+    }
+
+    #[test]
+    fn test_pmem_restore_measures_the_passed_descriptor() {
+        const MIB2: u64 = 0x20_0000;
+        let mut larger = io::Cursor::new(vec![0u8; 2 * MIB2 as usize]);
+        let probed = PmemConfig {
+            file: None,
+            fd: Some(7),
+            size: Some(MIB2),
+            discard_writes: true,
+            ..pmem_fixture()
+        };
+
+        // A restore measures the descriptor even though the config has a
+        // size, so a backing larger than what the guest saw is refused.
+        let measured = probed.backing_size(&mut larger, true).unwrap();
+        assert_eq!(measured, 2 * MIB2);
+        let saved = virtio_devices::PmemSavedGeometry::Backed {
+            start: 0,
+            size: MIB2,
+        };
+        assert_eq!(
+            saved.bind(0, MIB2, measured),
+            Err(virtio_devices::PmemBindError::SizeMismatch {
+                saved: MIB2,
+                backing: 2 * MIB2
+            })
+        );
+
+        // At boot, and for a file path, a configured size is what is mapped.
+        assert_eq!(probed.backing_size(&mut larger, false).unwrap(), MIB2);
+        let file_backed = PmemConfig {
+            size: Some(MIB2),
+            ..pmem_fixture()
+        };
+        assert_eq!(file_backed.backing_size(&mut larger, true).unwrap(), MIB2);
+
+        // Without a size, the backing's whole length is used.
+        let without_size = PmemConfig {
+            size: None,
+            ..probed.clone()
+        };
+        assert_eq!(
+            without_size.backing_size(&mut larger, false).unwrap(),
+            2 * MIB2
+        );
     }
 
     #[test]

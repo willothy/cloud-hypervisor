@@ -19,7 +19,7 @@ use std::fmt;
 #[cfg(feature = "kvm")]
 use std::fs;
 use std::fs::{File, OpenOptions};
-use std::io::{self, IsTerminal, Seek, SeekFrom, stdout};
+use std::io::{self, IsTerminal, stdout};
 use std::num::Wrapping;
 use std::os::fd::BorrowedFd;
 use std::os::unix::fs::OpenOptionsExt;
@@ -3591,20 +3591,16 @@ impl DeviceManager {
             _ => unreachable!("PmemConfig::validate enforces exactly one of file, fd and empty"),
         };
 
-        // The size the backing maps: `size` if given, else the backing's
-        // whole length.
+        // The size the backing maps; see PmemConfig::backing_size.
         let backing = match backing {
             Some((mut file, set_len)) => {
-                let size = if let Some(size) = pmem_cfg.size {
-                    if set_len {
-                        file.set_len(size)
-                            .map_err(DeviceManagerError::PmemFileSetLen)?;
-                    }
-                    size
-                } else {
-                    file.seek(SeekFrom::End(0))
-                        .map_err(DeviceManagerError::PmemFileSetLen)?
-                };
+                if set_len && let Some(size) = pmem_cfg.size {
+                    file.set_len(size)
+                        .map_err(DeviceManagerError::PmemFileSetLen)?;
+                }
+                let size = pmem_cfg
+                    .backing_size(&mut file, region_range.is_some())
+                    .map_err(DeviceManagerError::PmemFileSetLen)?;
                 Some((file, size))
             }
             None => None,
