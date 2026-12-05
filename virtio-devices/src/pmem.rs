@@ -161,10 +161,46 @@ impl Request {
     }
 }
 
+/// What a guest's flush of a pmem device makes durable.
+#[derive(Debug)]
+enum FlushTarget {
+    /// A backing whose descriptor was opened read-only. It can only be
+    /// mapped privately, so no guest write ever reaches the file and a flush
+    /// has nothing to sync.
+    ReadOnly,
+    /// A writable backing, synced on every flush.
+    Writable(File),
+}
+
+impl FlushTarget {
+    /// The flush target of `disk`, by the access mode its descriptor was
+    /// opened with.
+    fn of(disk: File) -> io::Result<Self> {
+        // SAFETY: F_GETFL only reads the flags of a descriptor `disk` owns.
+        let flags = unsafe { libc::fcntl(disk.as_raw_fd(), libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(if flags & libc::O_ACCMODE == libc::O_RDONLY {
+            Self::ReadOnly
+        } else {
+            Self::Writable(disk)
+        })
+    }
+
+    /// Make the guest's writes to the backing durable.
+    fn flush(&self) -> io::Result<()> {
+        match self {
+            Self::ReadOnly => Ok(()),
+            Self::Writable(disk) => disk.sync_all(),
+        }
+    }
+}
+
 struct PmemEpollHandler {
     mem: GuestMemoryAtomic<GuestMemoryMmap>,
     queue: Queue,
-    disk: File,
+    flush: FlushTarget,
     interrupt_cb: Arc<dyn VirtioInterrupt>,
     queue_evt: EventFd,
     kill_evt: EventFd,
@@ -179,7 +215,7 @@ impl PmemEpollHandler {
             let len = match Request::parse(&mut desc_chain, self.access_platform.as_deref()) {
                 Ok(ref req) => {
                     let status_code = match req.type_ {
-                        RequestType::Flush => match self.disk.sync_all() {
+                        RequestType::Flush => match self.flush.flush() {
                             Ok(()) => VIRTIO_PMEM_RESP_TYPE_OK,
                             Err(e) => {
                                 error!("Failed flushing disk image: {e}");
@@ -573,13 +609,17 @@ impl VirtioDevice for Pmem {
                 error!("failed cloning pmem disk: {e}");
                 ActivateError::BadActivate
             })?;
+            let flush = FlushTarget::of(disk).map_err(|e| {
+                error!("failed reading how pmem disk was opened: {e}");
+                ActivateError::BadActivate
+            })?;
 
             let (_, queue, queue_evt) = queues.remove(0);
 
             let mut handler = PmemEpollHandler {
                 mem,
                 queue,
-                disk,
+                flush,
                 interrupt_cb: Arc::clone(&interrupt_cb),
                 queue_evt,
                 kill_evt,
@@ -649,9 +689,12 @@ impl Migratable for Pmem {}
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use vm_memory::MmapRegion;
     use vm_memory::bitmap::AtomicBitmap;
     use vmm_sys_util::eventfd::EFD_NONBLOCK;
+    use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
 
@@ -694,6 +737,29 @@ mod tests {
     /// The state the device's snapshot carries, read back from it.
     fn saved(pmem: &mut Pmem) -> PmemState {
         pmem.snapshot().unwrap().to_state().unwrap()
+    }
+
+    #[test]
+    fn test_a_read_only_backing_is_never_synced() {
+        let file = TempFile::new().unwrap();
+        let read_only = File::open(file.as_path()).unwrap();
+        let flush = FlushTarget::of(read_only).unwrap();
+        assert!(matches!(flush, FlushTarget::ReadOnly), "{flush:?}");
+        flush.flush().unwrap();
+    }
+
+    #[test]
+    fn test_a_writable_backing_is_synced() {
+        let file = TempFile::new().unwrap();
+        for options in [
+            OpenOptions::new().read(true).write(true).clone(),
+            OpenOptions::new().write(true).clone(),
+        ] {
+            let writable = options.open(file.as_path()).unwrap();
+            let flush = FlushTarget::of(writable).unwrap();
+            assert!(matches!(flush, FlushTarget::Writable(_)), "{flush:?}");
+            flush.flush().unwrap();
+        }
     }
 
     #[test]
